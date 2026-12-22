@@ -1,0 +1,7 @@
+/target/
+/reports/
+/native/build/
+/native/bin/
+/native/lib/
+/docs/
+*.json.tmp
