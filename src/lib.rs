@@ -2,6 +2,7 @@ pub mod autostart;
 pub mod capture;
 pub mod contrast;
 pub mod sampling;
+pub mod settings;
 pub mod taskbar;
 pub mod tray;
 pub mod ui;

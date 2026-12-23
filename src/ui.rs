@@ -2,6 +2,7 @@
 //! 使用低内存 GDI 双缓冲绘制像素风界面，关闭字体抗锯齿。
 
 use crate::autostart;
+use crate::settings;
 use crate::taskbar::{TaskbarPhase, TaskbarService, TaskbarStatus};
 use crate::tray;
 use std::ffi::c_void;
@@ -45,6 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WINDOW_W: f32 = 500.0;
 const WINDOW_H: f32 = 420.0;
+const VERSION_TEXT: &str = concat!("任务栏外观控制 · v", env!("CARGO_PKG_VERSION"));
 const TIMER_ID: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 // 真正退出：托盘菜单“退出”和界面“退出”按钮都发此消息，与“关闭到托盘”区分。
@@ -144,7 +146,7 @@ impl UiApp {
             old_pen: HGDIOBJ::default(),
             buffer_width: 0,
             buffer_height: 0,
-            service: TaskbarService::start(tap_dll),
+            service: TaskbarService::start(tap_dll, settings::load()),
             hover: HitZone::None,
             pressed: HitZone::None,
             autostart: autostart::is_enabled().unwrap_or(false),
@@ -336,11 +338,11 @@ impl UiApp {
         match zone {
             HitZone::Toggle => {
                 let enabled = !self.service.desired();
-                self.service.set_enabled(enabled);
+                report_save(self.service.set_enabled(enabled));
             }
             HitZone::Adaptive => {
                 let enabled = !self.service.adaptive_desired();
-                self.service.set_adaptive_enabled(enabled);
+                report_save(self.service.set_adaptive_enabled(enabled));
             }
             HitZone::Autostart => self.toggle_autostart(),
             HitZone::Exit => unsafe {
@@ -409,13 +411,13 @@ impl UiApp {
             tray::CMD_SHOW => self.show_main_window(),
             tray::CMD_TOGGLE => {
                 let enabled = !self.service.desired();
-                self.service.set_enabled(enabled);
+                report_save(self.service.set_enabled(enabled));
             }
             tray::CMD_ADAPTIVE => {
                 let enabled = !self.service.adaptive_desired();
-                self.service.set_adaptive_enabled(enabled);
+                report_save(self.service.set_adaptive_enabled(enabled));
             }
-            tray::CMD_RESTORE => self.service.restore_default(),
+            tray::CMD_RESTORE => report_save(self.service.restore_default()),
             tray::CMD_AUTOSTART => self.toggle_autostart(),
             tray::CMD_EXIT => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_LUMABAR_EXIT, WPARAM(0), LPARAM(0));
@@ -601,7 +603,7 @@ fn draw_ui(
     draw_text(
         target,
         &formats.subtitle,
-        "任务栏外观控制",
+        VERSION_TEXT,
         77,
         50,
         210,
@@ -994,6 +996,12 @@ fn point_in_rect(x: f32, y: f32, left: f32, top: f32, width: f32, height: f32) -
 // 颜色常量使用 0xRRGGBB，GDI 的 COLORREF 需要转换成 0x00BBGGRR。
 fn colorref(rgb: u32) -> COLORREF {
     COLORREF(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF))
+}
+
+fn report_save(result: Result<(), String>) {
+    if let Err(error) = result {
+        show_message("LumaBar", &format!("保存开关状态失败：{error}"), true);
+    }
 }
 
 fn wide(value: &str) -> Vec<u16> {

@@ -1,6 +1,6 @@
 [package]
 name = "lumabar-probe"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "LumaBar Windows 11 透明任务栏与桌面控制界面"
 license-file = "LICENSE"

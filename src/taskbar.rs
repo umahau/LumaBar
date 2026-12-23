@@ -1,6 +1,7 @@
 //! 任务栏透明后台控制器。
 //! 在独立线程中维护 Explorer TAP 会话，界面线程通过消息通道控制并读取状态。
 
+use crate::settings::{self, Settings};
 use crate::{capture, contrast::Foreground, sampling, uia, xaml};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,13 +63,27 @@ pub struct TaskbarStatus {
 }
 
 impl TaskbarStatus {
-    fn initial() -> Self {
+    fn initial(settings: Settings) -> Self {
+        let active = settings.transparent || settings.adaptive;
+        let message = if settings.transparent && settings.adaptive {
+            "正在开启透明任务栏与自适应颜色..."
+        } else if settings.transparent {
+            "正在开启透明任务栏..."
+        } else if settings.adaptive {
+            "正在开启自适应任务栏颜色..."
+        } else {
+            "任务栏外观未启用，开启开关即可生效"
+        };
         Self {
-            desired: true,
-            adaptive: false,
-            phase: TaskbarPhase::Connecting,
+            desired: active,
+            adaptive: settings.adaptive,
+            phase: if active {
+                TaskbarPhase::Connecting
+            } else {
+                TaskbarPhase::Off
+            },
             explorer_pid: None,
-            message: "正在开启透明任务栏...".to_string(),
+            message: message.to_string(),
         }
     }
 }
@@ -89,13 +104,13 @@ pub struct TaskbarService {
 }
 
 impl TaskbarService {
-    pub fn start(tap_dll: PathBuf) -> Self {
+    pub fn start(tap_dll: PathBuf, initial_settings: Settings) -> Self {
         let (command_tx, command_rx) = mpsc::channel();
         let (status_tx, status_rx) = mpsc::channel();
-        // 图形界面启动后默认开启透明任务栏，用户可从托盘或主界面关闭。
-        let desired = Arc::new(AtomicBool::new(true));
-        let adaptive = Arc::new(AtomicBool::new(false));
-        let initial = TaskbarStatus::initial();
+        // 按上次保存的开关状态启动，首次运行由 Settings 默认值决定。
+        let desired = Arc::new(AtomicBool::new(initial_settings.transparent));
+        let adaptive = Arc::new(AtomicBool::new(initial_settings.adaptive));
+        let initial = TaskbarStatus::initial(initial_settings);
         let _ = status_tx.send(initial.clone());
         let worker_desired = Arc::clone(&desired);
         let worker_adaptive = Arc::clone(&adaptive);
@@ -118,20 +133,30 @@ impl TaskbarService {
         }
     }
 
-    pub fn set_enabled(&self, enabled: bool) {
+    pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
         self.desired.store(enabled, Ordering::SeqCst);
         let _ = self.commands.send(Command::Sync);
+        self.persist()
     }
 
-    pub fn set_adaptive_enabled(&self, enabled: bool) {
+    pub fn set_adaptive_enabled(&self, enabled: bool) -> Result<(), String> {
         self.adaptive.store(enabled, Ordering::SeqCst);
         let _ = self.commands.send(Command::Sync);
+        self.persist()
     }
 
-    pub fn restore_default(&self) {
+    pub fn restore_default(&self) -> Result<(), String> {
         self.desired.store(false, Ordering::SeqCst);
         self.adaptive.store(false, Ordering::SeqCst);
         let _ = self.commands.send(Command::Sync);
+        self.persist()
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        settings::save(Settings {
+            transparent: self.desired(),
+            adaptive: self.adaptive_desired(),
+        })
     }
 
     pub fn reconnect(&self) {
