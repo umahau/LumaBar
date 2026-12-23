@@ -191,13 +191,13 @@ fn run_transparent_taskbar(tap_dll: PathBuf, duration_ms: u32) {
         }
 
         if should_stop(deadline) {
-            let _ = session.write_command(1, false, true, std::process::id());
+            let _ = session.write_command(1, false, None, true, std::process::id());
             let _ = session.wait_for_unadvised(Duration::from_secs(2));
             session.remove_command_file();
             break;
         }
 
-        if let Err(error) = session.write_command(1, true, false, std::process::id()) {
+        if let Err(error) = session.write_command(1, true, None, false, std::process::id()) {
             eprintln!("切换透明任务栏失败: {error}");
             session.remove_command_file();
             sleep_with_stop(500, deadline);
@@ -232,7 +232,7 @@ fn run_transparent_taskbar(tap_dll: PathBuf, duration_ms: u32) {
         }
 
         seq += 1;
-        let _ = session.write_command(seq, false, true, std::process::id());
+        let _ = session.write_command(seq, false, None, true, std::process::id());
         let restored = session.wait_for_unadvised(Duration::from_secs(3));
         if restored && uia::process_ids("explorer.exe").contains(&target_pid) {
             println!("任务栏已恢复原始外观。");

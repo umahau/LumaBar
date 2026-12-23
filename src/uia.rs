@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
 };
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -238,14 +238,24 @@ fn describe(element: &IUIAutomationElement) -> ElementInfo {
     let automation_id = read_automation_id(element);
     let name = read_name(element);
     let bounds = read_rect(element);
+    let lower_name = name.to_lowercase();
     let is_system_tray = class_name.starts_with("SystemTray.");
     let is_clock_candidate = name.starts_with("时钟") || name.starts_with("Clock");
     let is_input_indicator = name.contains("输入指示")
         || class_name.contains("Language")
         || automation_id.contains("Language");
-    let is_network_like = name.starts_with("网络") || name.starts_with("Network");
-    let is_volume_like = name.starts_with("音量") || name.starts_with("Volume");
-    let is_battery_like = name.starts_with("电源") || name.starts_with("Battery");
+    let is_network_like = name.starts_with("网络")
+        || name.contains("无线")
+        || lower_name.contains("network")
+        || lower_name.contains("wifi");
+    let is_volume_like = name.starts_with("音量")
+        || name.contains("扬声器")
+        || lower_name.contains("volume")
+        || lower_name.contains("speaker");
+    let is_battery_like = name.starts_with("电源")
+        || name.starts_with("电池")
+        || lower_name.contains("battery")
+        || lower_name.contains("power");
     let is_app_notify_icon = automation_id == "NotifyItemIcon";
     ElementInfo {
         control_type: control_type_name(control_type_id).to_string(),
@@ -357,6 +367,28 @@ pub fn probe() -> Result<ProbeReport> {
         CoUninitialize();
     }
     result
+}
+
+/// 只读取主任务栏窗口的当前矩形，不枚举 UIA 子树。
+///
+/// 自适应采样每秒调用一次，用来判断任务栏是否移动或隐藏；
+/// 完整的 UIA 枚举开销约 300ms，只在布局变化时才需要。
+pub fn taskbar_bounds() -> Option<Rect> {
+    let pids = explorer_pids();
+    let handles = find_taskbar_windows(&pids);
+    let hwnd = handles.iter().copied().find(|hwnd| {
+        let mut class_name = [0u16; 64];
+        let len = unsafe { GetClassNameW(*hwnd, &mut class_name) };
+        String::from_utf16_lossy(&class_name[..len.max(0) as usize]) == "Shell_TrayWnd"
+    })?;
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    Some(Rect {
+        left: rect.left,
+        top: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+    })
 }
 
 fn os_version() -> String {

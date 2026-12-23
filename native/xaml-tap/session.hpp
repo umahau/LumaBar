@@ -50,16 +50,26 @@ struct TapState {
     unsigned int geometry_last_error = 0;
     std::wstring geometry_note;
     std::atomic<bool> shutdown_requested{false};
+    std::atomic<bool> advised{false};
+    // 只有 --xaml 诊断模式（duration_ms > 0）才需要周期性几何刷新。
+    std::atomic<bool> snapshot_enabled{false};
     std::atomic<unsigned int> timer_threads{0};
     std::atomic<unsigned int> shutdown_acks{0};
     std::atomic<bool> transparent_active{false};
     std::atomic<unsigned int> transparent_nodes{0};
+    std::atomic<bool> adaptive_active{false};
+    std::atomic<bool> adaptive_tray_white{false};
+    std::atomic<bool> adaptive_clock_white{false};
+    std::atomic<bool> theme_applied{false};
 };
 
 struct TapCommand {
     unsigned long long seq = 0;
     bool has_seq = false;
     bool transparent = false;
+    bool adaptive = false;
+    bool tray_white = false;
+    bool clock_white = false;
     bool quit = false;
     unsigned long owner_pid = 0;
 };
@@ -96,6 +106,12 @@ inline bool ReadTapCommand(TapCommand& command) {
             parsed.has_seq = true;
         } else if (key == "transparent") {
             parsed.transparent = value == "1";
+        } else if (key == "adaptive") {
+            parsed.adaptive = value == "1";
+        } else if (key == "tray") {
+            parsed.tray_white = value == "1";
+        } else if (key == "clock") {
+            parsed.clock_white = value == "1";
         } else if (key == "quit") {
             parsed.quit = value == "1";
         } else if (key == "owner") {

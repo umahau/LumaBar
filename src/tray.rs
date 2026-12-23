@@ -25,6 +25,7 @@ pub const CMD_TOGGLE: usize = 1002;
 pub const CMD_RESTORE: usize = 1003;
 pub const CMD_EXIT: usize = 1004;
 pub const CMD_AUTOSTART: usize = 1005;
+pub const CMD_ADAPTIVE: usize = 1006;
 
 // 托盘图标持有者：负责添加、更新提示文字以及在退出时移除图标。
 pub struct TrayIcon {
@@ -89,11 +90,17 @@ impl TrayIcon {
     pub fn show_menu(
         &self,
         enabled: bool,
+        adaptive_enabled: bool,
         restore_enabled: bool,
         autostart_enabled: bool,
     ) -> Option<usize> {
         let menu = unsafe { CreatePopupMenu() }.ok()?;
         let toggle_flags = if enabled {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let adaptive_flags = if adaptive_enabled {
             MF_STRING | MF_CHECKED
         } else {
             MF_STRING
@@ -112,6 +119,7 @@ impl TrayIcon {
             let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, w!("显示主界面"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
             let _ = AppendMenuW(menu, toggle_flags, CMD_TOGGLE, w!("透明任务栏"));
+            let _ = AppendMenuW(menu, adaptive_flags, CMD_ADAPTIVE, w!("自适应任务栏颜色"));
             let _ = AppendMenuW(menu, restore_flags, CMD_RESTORE, w!("恢复默认外观"));
             let _ = AppendMenuW(menu, autostart_flags, CMD_AUTOSTART, w!("开机自启动"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));

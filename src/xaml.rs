@@ -162,6 +162,12 @@ pub struct XamlSession {
     pub log_path: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForegroundCommand {
+    pub tray_white: bool,
+    pub clock_white: bool,
+}
+
 impl XamlSession {
     pub fn read_log(&self) -> String {
         read_shared(&self.log_path)
@@ -201,17 +207,34 @@ impl XamlSession {
         &self,
         seq: u64,
         transparent: bool,
+        adaptive: Option<ForegroundCommand>,
         quit: bool,
         owner_pid: u32,
     ) -> Result<(), String> {
         let path = command_path(self.target_pid);
+        // 全部字段每次都写，避免 TAP 读到缺字段的文件时把自适应误判为关闭。
+        let (adaptive_flag, tray, clock) = match adaptive {
+            Some(adaptive) => (
+                1,
+                u8::from(adaptive.tray_white),
+                u8::from(adaptive.clock_white),
+            ),
+            None => (0, 0, 0),
+        };
         let content = format!(
-            "seq={seq}\ntransparent={}\nquit={}\nowner={owner_pid}\n",
+            "seq={seq}\ntransparent={}\nquit={}\nowner={owner_pid}\nadaptive={adaptive_flag}\ntray={tray}\nclock={clock}\n",
             u8::from(transparent),
             u8::from(quit)
         );
-        std::fs::write(&path, content)
-            .map_err(|error| format!("写入命令文件 {} 失败: {error}", path.display()))
+        // TAP 每 120ms 轮询该文件，必须原子替换：先写临时文件再改名，
+        // 否则读到截断的中间态会让自适应状态每秒来回翻转，任务栏持续闪烁。
+        let temp = path.with_extension("tmp");
+        std::fs::write(&temp, content)
+            .map_err(|error| format!("写入命令文件 {} 失败: {error}", temp.display()))?;
+        std::fs::rename(&temp, &path).map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            format!("替换命令文件 {} 失败: {error}", path.display())
+        })
     }
 
     pub fn wait_for_unadvised(&self, timeout: Duration) -> bool {

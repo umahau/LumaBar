@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WINDOW_W: f32 = 500.0;
-const WINDOW_H: f32 = 340.0;
+const WINDOW_H: f32 = 420.0;
 const TIMER_ID: usize = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 // 真正退出：托盘菜单“退出”和界面“退出”按钮都发此消息，与“关闭到托盘”区分。
@@ -77,6 +77,7 @@ const SURFACE_SOFT: u32 = 0xF1F5F9;
 enum HitZone {
     None,
     Toggle,
+    Adaptive,
     Autostart,
     Exit,
 }
@@ -285,15 +286,17 @@ impl UiApp {
     }
 
     fn restore_enabled(&self) -> bool {
-        self.service.desired() || self.service.status().phase != TaskbarPhase::Off
+        self.service.active_desired() || self.service.status().phase != TaskbarPhase::Off
     }
 
     fn hit_test(&self, x: f32, y: f32) -> HitZone {
-        if point_in_rect(x, y, 350.0, 96.0, 128.0, 112.0) {
+        if point_in_rect(x, y, 350.0, 96.0, 128.0, 90.0) {
             HitZone::Toggle
-        } else if point_in_rect(x, y, 162.0, 172.0, 158.0, 38.0) {
+        } else if point_in_rect(x, y, 350.0, 200.0, 128.0, 90.0) {
+            HitZone::Adaptive
+        } else if point_in_rect(x, y, 44.0, 320.0, 158.0, 38.0) {
             HitZone::Autostart
-        } else if point_in_rect(x, y, 382.0, 276.0, 78.0, 34.0) {
+        } else if point_in_rect(x, y, 382.0, 322.0, 78.0, 34.0) {
             HitZone::Exit
         } else {
             HitZone::None
@@ -335,6 +338,10 @@ impl UiApp {
                 let enabled = !self.service.desired();
                 self.service.set_enabled(enabled);
             }
+            HitZone::Adaptive => {
+                let enabled = !self.service.adaptive_desired();
+                self.service.set_adaptive_enabled(enabled);
+            }
             HitZone::Autostart => self.toggle_autostart(),
             HitZone::Exit => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_LUMABAR_EXIT, WPARAM(0), LPARAM(0));
@@ -353,10 +360,15 @@ impl UiApp {
 
     fn tooltip_text(&self) -> String {
         let status = self.service.status();
-        let phase = effective_phase(status, self.service.desired());
+        let active = self.service.active_desired();
+        let phase = effective_phase(status, active);
         let state = match phase {
+            TaskbarPhase::On if self.service.adaptive_desired() && self.service.desired() => {
+                "透明与自适应已启用"
+            }
+            TaskbarPhase::On if self.service.adaptive_desired() => "系统托盘自适应已启用",
             TaskbarPhase::On => "透明已启用",
-            TaskbarPhase::Connecting | TaskbarPhase::Off if self.service.desired() => "正在连接",
+            TaskbarPhase::Connecting | TaskbarPhase::Off if active => "正在连接",
             TaskbarPhase::Restoring => "正在恢复",
             TaskbarPhase::Error => "连接异常",
             _ => "未启用",
@@ -379,12 +391,15 @@ impl UiApp {
     }
 
     fn show_tray_menu(&mut self) {
-        let desired = self.service.desired();
+        let transparent = self.service.desired();
+        let adaptive = self.service.adaptive_desired();
         let restore_enabled = self.restore_enabled();
         let Some(tray_icon) = self.tray.as_ref() else {
             return;
         };
-        if let Some(command) = tray_icon.show_menu(desired, restore_enabled, self.autostart) {
+        if let Some(command) =
+            tray_icon.show_menu(transparent, adaptive, restore_enabled, self.autostart)
+        {
             self.handle_tray_command(command);
         }
     }
@@ -396,7 +411,11 @@ impl UiApp {
                 let enabled = !self.service.desired();
                 self.service.set_enabled(enabled);
             }
-            tray::CMD_RESTORE => self.service.set_enabled(false),
+            tray::CMD_ADAPTIVE => {
+                let enabled = !self.service.adaptive_desired();
+                self.service.set_adaptive_enabled(enabled);
+            }
+            tray::CMD_RESTORE => self.service.restore_default(),
             tray::CMD_AUTOSTART => self.toggle_autostart(),
             tray::CMD_EXIT => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_LUMABAR_EXIT, WPARAM(0), LPARAM(0));
@@ -565,16 +584,12 @@ fn draw_ui(
     pressed: HitZone,
 ) {
     let status = service.status();
-    let desired = service.desired();
-    let phase = effective_phase(status, desired);
-    let (badge_bg, badge_fg, badge_label) = match (desired, phase) {
-        (false, TaskbarPhase::Restoring) => (WARN_SOFT, WARN, "恢复中"),
-        (false, _) => (SURFACE_SOFT, MUTED, "未启用"),
-        (true, TaskbarPhase::On) => (SUCCESS_SOFT, SUCCESS, "已启用"),
-        (true, TaskbarPhase::Error) => (DANGER_SOFT, DANGER, "连接异常"),
-        (true, TaskbarPhase::Restoring) => (WARN_SOFT, WARN, "恢复中"),
-        (true, _) => (ACCENT_SOFT, ACCENT, "连接中"),
-    };
+    let transparent = service.desired();
+    let adaptive = service.adaptive_desired();
+    let active = transparent || adaptive;
+    let phase = effective_phase(status, active);
+    let transparent_badge = mode_badge(transparent, phase);
+    let adaptive_badge = mode_badge(adaptive, phase);
 
     draw_pixel_cloud(target, 382, 22, CLOUD);
     draw_pixel_sparkle(target, 236, 25, SUN);
@@ -586,7 +601,7 @@ fn draw_ui(
     draw_text(
         target,
         &formats.subtitle,
-        "任务栏透明控制",
+        "任务栏外观控制",
         77,
         50,
         210,
@@ -594,8 +609,8 @@ fn draw_ui(
         MUTED,
     );
 
-    // 核心操作卡片。
-    draw_pixel_panel(target, 28, 84, 444, 164, CARD);
+    // 透明是主功能，系统托盘前景自适应可独立叠加；卡片底部预留徽章边距。
+    draw_pixel_panel(target, 28, 84, 444, 220, CARD);
     draw_text(target, &formats.title, "透明任务栏", 48, 102, 280, 32, INK);
     draw_text(
         target,
@@ -607,22 +622,102 @@ fn draw_ui(
         24,
         MUTED,
     );
-
     draw_pixel_badge(
         target,
         formats,
-        badge_bg,
-        badge_fg,
-        badge_label,
+        transparent_badge.0,
+        transparent_badge.1,
+        transparent_badge.2,
         48,
-        178,
+        166,
         88,
         28,
     );
+
+    let switch_x = 372;
+    draw_pixel_switch(
+        target,
+        switch_x,
+        104,
+        transparent,
+        hover == HitZone::Toggle,
+        pressed == HitZone::Toggle,
+    );
+    draw_text(
+        target,
+        &formats.toggle_label,
+        if transparent {
+            "已开启"
+        } else {
+            "点击开启"
+        },
+        switch_x - 18,
+        152,
+        112,
+        24,
+        if transparent { ACCENT } else { MUTED },
+    );
+
+    draw_text(
+        target,
+        &formats.title,
+        "自适应任务栏颜色",
+        48,
+        206,
+        300,
+        32,
+        INK,
+    );
+    draw_text(
+        target,
+        &formats.body,
+        "时间日期与托盘图标自动适配黑白",
+        48,
+        242,
+        286,
+        24,
+        MUTED,
+    );
+    draw_pixel_badge(
+        target,
+        formats,
+        adaptive_badge.0,
+        adaptive_badge.1,
+        adaptive_badge.2,
+        48,
+        270,
+        88,
+        28,
+    );
+    draw_pixel_switch(
+        target,
+        switch_x,
+        208,
+        adaptive,
+        hover == HitZone::Adaptive,
+        pressed == HitZone::Adaptive,
+    );
+    draw_text(
+        target,
+        &formats.toggle_label,
+        if adaptive {
+            "已开启"
+        } else {
+            "点击开启"
+        },
+        switch_x - 18,
+        256,
+        112,
+        24,
+        if adaptive { ACCENT } else { MUTED },
+    );
+
+    // 底部保留开机自启动、退出按钮和当前运行状态。
+    draw_pixel_panel(target, 28, 314, 444, 50, CARD);
     draw_pixel_checkbox(
         target,
-        168,
-        181,
+        48,
+        326,
         autostart_enabled,
         hover == HitZone::Autostart,
     );
@@ -630,70 +725,58 @@ fn draw_ui(
         target,
         &formats.footer,
         "开机自启动",
-        198,
-        177,
+        78,
+        322,
         126,
         30,
         if autostart_enabled { INK } else { MUTED },
-    );
-
-    let switch_x = 372;
-    let switch_y = 108;
-    draw_pixel_switch(
-        target,
-        switch_x,
-        switch_y,
-        desired,
-        hover == HitZone::Toggle,
-        pressed == HitZone::Toggle,
-    );
-    draw_text(
-        target,
-        &formats.toggle_label,
-        if desired { "已开启" } else { "点击开启" },
-        switch_x - 18,
-        switch_y + 48,
-        112,
-        24,
-        if desired { ACCENT } else { MUTED },
-    );
-
-    // 底部只保留运行提示和退出按钮。
-    draw_pixel_panel(target, 28, 270, 444, 46, CARD);
-    let footer_text = if matches!(phase, TaskbarPhase::Connecting | TaskbarPhase::Restoring)
-        || (desired && phase == TaskbarPhase::Error)
-    {
-        status.message.as_str()
-    } else if desired && phase == TaskbarPhase::On {
-        "透明任务栏正在运行"
-    } else {
-        "关闭窗口后仍在托盘运行"
-    };
-    draw_pixel_indicator(target, 44, 288, if desired { SUCCESS } else { MUTED });
-    draw_text(
-        target,
-        &formats.footer,
-        footer_text,
-        60,
-        280,
-        310,
-        26,
-        MUTED,
     );
     draw_pixel_button(
         target,
         &formats.button,
         "退出",
         382,
-        276,
+        322,
         78,
         34,
         hover == HitZone::Exit,
         pressed == HitZone::Exit,
     );
 
+    let footer_text = if matches!(
+        phase,
+        TaskbarPhase::On | TaskbarPhase::Connecting | TaskbarPhase::Restoring | TaskbarPhase::Error
+    ) {
+        status.message.as_str()
+    } else {
+        "关闭窗口后仍在托盘运行"
+    };
+    draw_pixel_indicator(target, 44, 380, if active { SUCCESS } else { MUTED });
+    draw_text(
+        target,
+        &formats.footer,
+        footer_text,
+        60,
+        372,
+        360,
+        26,
+        MUTED,
+    );
+
     // 窗口固定宽度，这里只保留宽度以提醒布局基于当前客户区尺寸。
     let _ = width;
+}
+
+fn mode_badge(desired: bool, phase: TaskbarPhase) -> (u32, u32, &'static str) {
+    if !desired {
+        return (SURFACE_SOFT, MUTED, "未启用");
+    }
+    match phase {
+        TaskbarPhase::On => (SUCCESS_SOFT, SUCCESS, "已启用"),
+        TaskbarPhase::Error => (DANGER_SOFT, DANGER, "连接异常"),
+        TaskbarPhase::Restoring => (WARN_SOFT, WARN, "恢复中"),
+        TaskbarPhase::Connecting | TaskbarPhase::Off => (ACCENT_SOFT, ACCENT, "连接中"),
+    }
 }
 
 fn effective_phase(status: &TaskbarStatus, desired: bool) -> TaskbarPhase {

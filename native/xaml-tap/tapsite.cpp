@@ -381,6 +381,7 @@ public:
         }
 
         if (duration_ms_ > 0) {
+            state_->snapshot_enabled.store(true);
             const unsigned int snapshot_delay = duration_ms_ / 2 < 300
                 ? 300
                 : (duration_ms_ / 2 > 1500 ? 1500 : duration_ms_ / 2);
@@ -435,6 +436,7 @@ private:
                 std::lock_guard<std::mutex> lock(advised_->mutex);
                 hr = advised_->hr;
             }
+            state_->advised.store(true);
             output_ << "{\"event\":\"advised\",\"hr\":\"" << HResultHex(hr) << "\"}\n";
             output_.flush();
             return 0;
@@ -498,6 +500,9 @@ private:
                     << ",\"rects\":" << state_->geometry_rects
                     << ",\"last_error\":" << state_->geometry_last_error
                     << ",\"transparent\":" << (state_->transparent_active.load() ? "true" : "false")
+                    << ",\"adaptive\":" << (state_->adaptive_active.load() ? "true" : "false")
+                    << ",\"tray_white\":" << (state_->adaptive_tray_white.load() ? "true" : "false")
+                    << ",\"clock_white\":" << (state_->adaptive_clock_white.load() ? "true" : "false")
                     << ",\"timer_threads\":" << state_->timer_threads.load()
                     << ",\"shutdown_acks\":" << state_->shutdown_acks.load()
                     << ",\"note\":\"" << JsonEscape(state_->geometry_note) << "\"}\n";
@@ -519,6 +524,16 @@ private:
             if (command.quit || !IsTapOwnerAlive(command.owner_pid)) {
                 RequestShutdown();
             }
+        }
+        const bool theme_applied = state_->theme_applied.load();
+        if (theme_applied != last_theme_applied_) {
+            last_theme_applied_ = theme_applied;
+            output_ << "{\"event\":\"theme\",\"applied\":"
+                    << (theme_applied ? "true" : "false")
+                    << ",\"tray_white\":" << (state_->adaptive_tray_white.load() ? "true" : "false")
+                    << ",\"clock_white\":" << (state_->adaptive_clock_white.load() ? "true" : "false")
+                    << "}\n";
+            output_.flush();
         }
         if (!state_->shutdown_requested.load()) {
             return;
@@ -565,6 +580,7 @@ private:
     unsigned int duration_ms_ = kDefaultDurationMs;
     ULONGLONG shutdown_deadline_ = 0;
     bool finished_ = false;
+    bool last_theme_applied_ = false;
 };
 
 } // namespace

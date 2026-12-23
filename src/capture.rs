@@ -22,8 +22,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIResource,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+    IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC,
 };
 
 #[derive(Clone, Debug)]
@@ -125,6 +125,40 @@ fn rect_contains(outer: Rect, inner: Rect) -> bool {
         && inner.top + inner.height <= outer.top + outer.height
 }
 
+/// 判断某个屏幕坐标是否落在已连接的显示器范围内。
+///
+/// 自动隐藏的任务栏窗口会整体滑出屏幕，这里用它区分"任务栏隐藏"和"任务栏可见"。
+pub fn output_contains(left: i32, top: i32) -> bool {
+    let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
+        Ok(factory) => factory,
+        Err(_) => return false,
+    };
+    let mut adapter_index = 0u32;
+    while let Ok(adapter1) = unsafe { factory.EnumAdapters1(adapter_index) } {
+        let Ok(adapter) = adapter1.cast::<IDXGIAdapter>() else {
+            adapter_index += 1;
+            continue;
+        };
+        let mut output_index = 0u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(output_index) } {
+            if let Ok(desc) = unsafe { output.GetDesc() } {
+                let rect = rect_from_output(&desc);
+                if desc.AttachedToDesktop.as_bool()
+                    && left >= rect.left
+                    && left < rect.left + rect.width
+                    && top >= rect.top
+                    && top < rect.top + rect.height
+                {
+                    return true;
+                }
+            }
+            output_index += 1;
+        }
+        adapter_index += 1;
+    }
+    false
+}
+
 fn read_region_from_resource(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
@@ -220,83 +254,54 @@ fn read_region_from_resource(
 /// 捕获虚拟桌面坐标 `region` 对应的当前屏幕帧。
 ///
 /// 只支持未旋转的显示器；区域必须完整落在同一个输出内。
+///
+/// 每次调用都会新建 D3D 设备和 Desktop Duplication，固定开销约 100ms；
+/// 周期采样请使用 [`ScreenCapturer`] 复用已建立的捕获会话。
 pub fn capture_region(
     region: Rect,
     timeout_ms: u32,
 ) -> std::result::Result<CapturedRegion, String> {
-    if region.width <= 0 || region.height <= 0 {
-        return Err("捕获区域为空".to_string());
-    }
-    let result = (|| -> Result<CapturedRegion> {
-        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
-        let mut found: Option<(u32, u32)> = None;
-        let mut available = Vec::new();
-        let mut adapter_index = 0u32;
-        'adapters: while let Ok(adapter1) = unsafe { factory.EnumAdapters1(adapter_index) } {
-            let adapter: IDXGIAdapter = adapter1.cast()?;
-            let mut output_index = 0u32;
-            while let Ok(output) = unsafe { adapter.EnumOutputs(output_index) } {
-                let desc = unsafe { output.GetDesc() }?;
-                if desc.AttachedToDesktop.as_bool() {
-                    let rect = rect_from_output(&desc);
-                    available.push(format!(
-                        "{}@{}x{}+{},{}",
-                        output_name(&desc),
-                        rect.width,
-                        rect.height,
-                        rect.left,
-                        rect.top
-                    ));
-                    if rect_contains(rect, region) && desc.Rotation == DXGI_MODE_ROTATION_IDENTITY {
-                        found = Some((adapter_index, output_index));
-                        break 'adapters;
-                    }
-                }
-                output_index += 1;
-            }
-            adapter_index += 1;
+    let mut capturer = ScreenCapturer::new(region)?;
+    capturer
+        .capture(region, timeout_ms)
+        .map_err(|error| format!("{error}"))
+}
+
+/// 可复用的 Desktop Duplication 捕获器。
+///
+/// 设备、输出和 duplication 只建立一次；自适应采样每秒只需 [`capture`]，
+/// 不再反复承担 D3D11CreateDevice 和 DuplicateOutput 的开销。
+pub struct ScreenCapturer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    duplication: IDXGIOutputDuplication,
+    output_desc: DXGI_OUTPUT_DESC,
+    output_rect: Rect,
+}
+
+impl ScreenCapturer {
+    /// 为包含 `region` 的显示器建立捕获会话。
+    pub fn new(region: Rect) -> std::result::Result<Self, String> {
+        if region.width <= 0 || region.height <= 0 {
+            return Err("捕获区域为空".to_string());
         }
-        let Some((adapter_index, output_index)) = found else {
+        build_capturer(region).map_err(|error| format!("{error}"))
+    }
+
+    /// 捕获 `region`，该区域必须与建立会话时位于同一显示器。
+    pub fn capture(&mut self, region: Rect, timeout_ms: u32) -> Result<CapturedRegion> {
+        if region.width <= 0 || region.height <= 0 {
             return Err(windows::core::Error::new(
                 windows::Win32::Foundation::E_FAIL,
-                format!(
-                    "没有未旋转的显示器完整包含区域 {},{} {}x{}；可用输出: {}",
-                    region.left,
-                    region.top,
-                    region.width,
-                    region.height,
-                    available.join(", ")
-                ),
+                "捕获区域为空",
             ));
-        };
-
-        let adapter1 = unsafe { factory.EnumAdapters1(adapter_index) }?;
-        let adapter: IDXGIAdapter = adapter1.cast()?;
-        let output = unsafe { adapter.EnumOutputs(output_index) }?;
-        let desc = unsafe { output.GetDesc() }?;
-        let output_rect = rect_from_output(&desc);
-
-        let mut device: Option<ID3D11Device> = None;
-        let mut context: Option<ID3D11DeviceContext> = None;
-        unsafe {
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE(std::ptr::null_mut()),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
         }
-        let device = device.expect("D3D11 设备未创建");
-        let context = context.expect("D3D11 上下文未创建");
-
-        let output1: IDXGIOutput1 = output.cast()?;
-        let duplication = unsafe { output1.DuplicateOutput(&device) }?;
-
+        if !rect_contains(self.output_rect, region) {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "捕获区域超出建立会话时的显示器",
+            ));
+        }
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         let mut last_image: Option<Image> = None;
         loop {
@@ -304,7 +309,10 @@ pub fn capture_region(
             let mut resource: Option<IDXGIResource> = None;
             let mut acquired = false;
             while !acquired {
-                match unsafe { duplication.AcquireNextFrame(100, &mut frame_info, &mut resource) } {
+                match unsafe {
+                    self.duplication
+                        .AcquireNextFrame(100, &mut frame_info, &mut resource)
+                } {
                     Ok(()) => acquired = true,
                     Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                         if Instant::now() >= deadline {
@@ -318,15 +326,19 @@ pub fn capture_region(
                 break;
             }
             let frame_result = match resource.as_ref() {
-                Some(resource) => {
-                    read_region_from_resource(&device, &context, resource, output_rect, region)
-                }
+                Some(resource) => read_region_from_resource(
+                    &self.device,
+                    &self.context,
+                    resource,
+                    self.output_rect,
+                    region,
+                ),
                 None => Err(windows::core::Error::new(
                     windows::Win32::Foundation::E_FAIL,
                     "AcquireNextFrame 未返回桌面资源",
                 )),
             };
-            let _ = unsafe { duplication.ReleaseFrame() };
+            let _ = unsafe { self.duplication.ReleaseFrame() };
             let image = frame_result?;
             // 首次 AcquireNextFrame 可能返回 LastPresentTime 为 0 的空帧；
             // 丢弃它并等待下一次真正呈现的桌面帧，避免把未合成画面当成背景。
@@ -344,11 +356,94 @@ pub fn capture_region(
         })?;
         Ok(CapturedRegion {
             image,
-            output_name: output_name(&desc),
-            output_rect,
+            output_name: output_name(&self.output_desc),
+            output_rect: self.output_rect,
         })
-    })();
-    result.map_err(|error| format!("{error}"))
+    }
+}
+
+fn build_capturer(region: Rect) -> Result<ScreenCapturer> {
+    if region.width <= 0 || region.height <= 0 {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "捕获区域为空",
+        ));
+    }
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+    let mut found: Option<(u32, u32)> = None;
+    let mut available = Vec::new();
+    let mut adapter_index = 0u32;
+    'adapters: while let Ok(adapter1) = unsafe { factory.EnumAdapters1(adapter_index) } {
+        let adapter: IDXGIAdapter = adapter1.cast()?;
+        let mut output_index = 0u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(output_index) } {
+            let desc = unsafe { output.GetDesc() }?;
+            if desc.AttachedToDesktop.as_bool() {
+                let rect = rect_from_output(&desc);
+                available.push(format!(
+                    "{}@{}x{}+{},{}",
+                    output_name(&desc),
+                    rect.width,
+                    rect.height,
+                    rect.left,
+                    rect.top
+                ));
+                if rect_contains(rect, region) && desc.Rotation == DXGI_MODE_ROTATION_IDENTITY {
+                    found = Some((adapter_index, output_index));
+                    break 'adapters;
+                }
+            }
+            output_index += 1;
+        }
+        adapter_index += 1;
+    }
+    let Some((adapter_index, output_index)) = found else {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            format!(
+                "没有未旋转的显示器完整包含区域 {},{} {}x{}；可用输出: {}",
+                region.left,
+                region.top,
+                region.width,
+                region.height,
+                available.join(", ")
+            ),
+        ));
+    };
+
+    let adapter1 = unsafe { factory.EnumAdapters1(adapter_index) }?;
+    let adapter: IDXGIAdapter = adapter1.cast()?;
+    let output = unsafe { adapter.EnumOutputs(output_index) }?;
+    let desc = unsafe { output.GetDesc() }?;
+    let output_rect = rect_from_output(&desc);
+
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+    unsafe {
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE(std::ptr::null_mut()),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+    }
+    let device = device.expect("D3D11 设备未创建");
+    let context = context.expect("D3D11 上下文未创建");
+
+    let output1: IDXGIOutput1 = output.cast()?;
+    let duplication = unsafe { output1.DuplicateOutput(&device) }?;
+    Ok(ScreenCapturer {
+        device,
+        context,
+        duplication,
+        output_desc: desc,
+        output_rect,
+    })
 }
 
 /// 把采样图像写成 24 位 BMP，便于人工核对捕获内容。
